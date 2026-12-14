@@ -79,10 +79,14 @@ else:
 
 logger.debug(f"Sending message to {receipient}: {message}")
 
-import http.client, urllib
-conn = http.client.HTTPSConnection("api.pushover.net:443")
-conn.request("POST", "/1/messages.json",
-  urllib.parse.urlencode({
+import http.client, urllib.parse, socket, time, sys
+
+# Retries when the network is down (e.g. DNS fails while a switch reboots):
+# the first failure detaches into the background, so Icinga is not blocked.
+retry_count = 5
+retry_delay = 60
+
+payload = urllib.parse.urlencode({
     "token": messenger["pushover_token"],
     "user": messenger["pushover_user"],
     "message": message,
@@ -90,5 +94,47 @@ conn.request("POST", "/1/messages.json",
     "title": title,
     "priority": priority,
     "html": html
-  }), { "Content-type": "application/x-www-form-urlencoded" })
-conn.getresponse()
+  })
+
+def send():
+	conn = http.client.HTTPSConnection("api.pushover.net", 443, timeout=20)
+	try:
+		conn.request("POST", "/1/messages.json", payload, { "Content-type": "application/x-www-form-urlencoded" })
+		conn.getresponse().read()
+	finally:
+		conn.close()
+
+def detach():
+	"""Fork into the background; the parent returns, the child continues."""
+	if os.fork() > 0:
+		sys.exit(0)
+	os.setsid()
+	if os.fork() > 0:
+		os._exit(0)
+	# Release the caller's stdout/stderr pipes so Icinga does not wait for us.
+	devnull = os.open(os.devnull, os.O_RDWR)
+	for fd in (0, 1, 2):
+		os.dup2(devnull, fd)
+	# Log to syslog from now on.
+	import logging.handlers
+	handler = logging.handlers.SysLogHandler(address='/dev/log')
+	handler.setFormatter(logging.Formatter('pushover-send: %(levelname)s - %(message)s'))
+	for h in list(logger.handlers):
+		logger.removeHandler(h)
+	logger.addHandler(handler)
+
+try:
+	send()
+except (socket.gaierror, OSError) as e:
+	logger.warning(f"Sending failed ({e}), retrying in the background {retry_count} times every {retry_delay} s")
+	detach()
+	for attempt in range(1, retry_count + 1):
+		time.sleep(retry_delay)
+		try:
+			send()
+			logger.warning(f"Sent after retry {attempt}: {title}")
+			break
+		except (socket.gaierror, OSError) as e:
+			logger.warning(f"Retry {attempt}/{retry_count} failed: {e}")
+	else:
+		logger.error(f"Giving up after {retry_count} retries: {title}")
